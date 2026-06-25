@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
+from st_aggrid import AgGrid, GridOptionsBuilder, GridUpdateMode, JsCode
 
 st.set_page_config(page_title="Elszámolás AI", page_icon="💼", layout="wide")
 
@@ -89,10 +90,11 @@ with st.sidebar:
 
 
 # ── Tabs ───────────────────────────────────────────────────────────────────────
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "🏦 Bankkivonatok feltöltés",
     "📋 Elemzés",
     "📊 Projektvezetés",
+    "📑 Összesítő",
     "ℹ️ Súgó",
 ])
 
@@ -240,79 +242,84 @@ with tab2:
     if df_el.empty:
         st.info("Még nincsenek adatok. Tölts fel bankkivonatokat az első fülön, vagy tölts be egy Elemzés Excel fájlt.")
     else:
-        # Szűrők
-        col_f1, col_f2, col_f3 = st.columns(3)
-        with col_f1:
-            filter_szamla = st.multiselect(
-                "Számla szűrő",
-                options=sorted(df_el["Számla"].dropna().unique()),
-                default=[],
-            )
-        with col_f2:
-            filter_tipus = st.multiselect(
-                "Típus szűrő",
-                options=sorted(df_el["típus"].dropna().unique()),
-                default=[],
-            )
-        with col_f3:
-            search_text = st.text_input("Keresés (Partner neve)")
-
-        df_view = df_el.copy()
-        if filter_szamla:
-            df_view = df_view[df_view["Számla"].isin(filter_szamla)]
-        if filter_tipus:
-            df_view = df_view[df_view["típus"].isin(filter_tipus)]
-        if search_text:
-            df_view = df_view[df_view["Partner neve"].str.contains(search_text, case=False, na=False)]
-
-        st.caption(f"{len(df_view)} sor látható / {len(df_el)} összesen")
-
-        # Típus legördülő lista - B és K értékek
         TIPUS_OPTIONS = [
             "", "K bank", "K könyvelés", "K iroda", "K munkabér", "K Robi", "K Zoli",
             "K Csabi", "K Roland", "K Rafu", "B munka", "közös",
         ]
 
-        edited = st.data_editor(
-            df_view,
-            use_container_width=True,
+        st.caption("💡 Kattints a fejlécre szűréshez és rendezéshez — mint Excelben. A típus cella szerkeszthető.")
+
+        # AgGrid beállítás
+        gb = GridOptionsBuilder.from_dataframe(df_el)
+        gb.configure_default_column(
+            filter=True,
+            sortable=True,
+            resizable=True,
+            floatingFilter=True,   # szűrőmező közvetlenül a fejléc alatt
+            editable=False,
+        )
+        # Típus: szerkeszthető legördülő
+        gb.configure_column("típus", editable=True,
+            cellEditor="agSelectCellEditor",
+            cellEditorParams={"values": TIPUS_OPTIONS},
+            filter="agSetColumnFilter",
+        )
+        # Számok
+        for col in ["Összeg", "Összeg nettó", "BCS összeg", "BR összeg", "BZ összeg", "DR összeg"]:
+            if col in df_el.columns:
+                gb.configure_column(col, type=["numericColumn", "numberColumnFilter"],
+                    valueFormatter="Math.round(value).toLocaleString('hu-HU')")
+        for col in ["BCS%", "BR%", "BZ%", "DR%", "közös%"]:
+            if col in df_el.columns:
+                gb.configure_column(col, type=["numericColumn", "numberColumnFilter"],
+                    valueFormatter="(value*100).toFixed(1)+'%'")
+        # Dátum
+        gb.configure_column("Valutanap", filter="agDateColumnFilter")
+        # Sor kijelölés
+        gb.configure_selection("multiple", use_checkbox=False)
+        gb.configure_grid_options(domLayout="normal")
+
+        grid_resp = AgGrid(
+            df_el,
+            gridOptions=gb.build(),
+            update_mode=GridUpdateMode.VALUE_CHANGED,
             height=500,
-            num_rows="dynamic",
-            column_config={
-                "típus": st.column_config.SelectboxColumn(
-                    "Típus",
-                    options=TIPUS_OPTIONS,
-                    required=False,
-                ),
-                "Összeg": st.column_config.NumberColumn("Összeg", format="%.0f"),
-                "Összeg nettó": st.column_config.NumberColumn("Összeg nettó", format="%.0f"),
-                "BCS%": st.column_config.NumberColumn("BCS%", format="%.3f", min_value=0, max_value=1),
-                "BR%":  st.column_config.NumberColumn("BR%",  format="%.3f", min_value=0, max_value=1),
-                "BZ%":  st.column_config.NumberColumn("BZ%",  format="%.3f", min_value=0, max_value=1),
-                "DR%":  st.column_config.NumberColumn("DR%",  format="%.3f", min_value=0, max_value=1),
-                "közös%": st.column_config.NumberColumn("közös%", format="%.3f", min_value=0, max_value=1),
-            },
-            key="elemzes_editor",
+            fit_columns_on_grid_load=False,
+            allow_unsafe_jscode=True,
+            key="elemzes_grid",
         )
 
         if st.button("💾 Változások mentése", type="primary"):
-            # Szerkesztett sorokat visszaírjuk az eredeti df-be
-            df_updated = df_el.copy()
-            df_updated.update(edited)
-            # Ha új sorok vagy törölt sorok
-            save_session_elemzes(edited)
-            st.success("Mentve!")
-            st.rerun()
-
-        # Gyors típus-hozzárendelés
-        with st.expander("⚡ Gyors típus-hozzárendelés (szűrt sorokhoz)"):
-            quick_tipus = st.selectbox("Típus", TIPUS_OPTIONS, key="quick_tipus")
-            if st.button("Alkalmazás a szűrt sorokra"):
-                idx = df_view.index
-                df_el.loc[idx, "típus"] = quick_tipus
-                save_session_elemzes(df_el)
-                st.success(f"{len(idx)} sorhoz rendelve: '{quick_tipus}'")
+            updated = grid_resp["data"]
+            if updated is not None:
+                save_session_elemzes(pd.DataFrame(updated))
+                st.success("Mentve!")
                 st.rerun()
+
+        # Gyors típus-hozzárendelés a kiválasztott sorokhoz
+        with st.expander("⚡ Gyors típus-hozzárendelés"):
+            st.caption("Szűrd a táblázatot, majd rendeld hozzá a típust az összes látható sorhoz.")
+            quick_tipus = st.selectbox("Típus", TIPUS_OPTIONS, key="quick_tipus")
+            col_q1, col_q2 = st.columns(2)
+            with col_q1:
+                if st.button("Alkalmazás a kiválasztott sorokra"):
+                    selected = grid_resp.get("selected_rows")
+                    if selected is not None and len(selected) > 0:
+                        sel_df = pd.DataFrame(selected)
+                        df_updated = df_el.copy()
+                        # Egyeztetés Valutanap + Összeg + Partner neve alapján
+                        for _, sel_row in sel_df.iterrows():
+                            mask = (
+                                (df_updated["Valutanap"].astype(str) == str(sel_row.get("Valutanap",""))) &
+                                (df_updated["Partner neve"].astype(str) == str(sel_row.get("Partner neve",""))) &
+                                (df_updated["Összeg"].astype(str) == str(sel_row.get("Összeg","")))
+                            )
+                            df_updated.loc[mask, "típus"] = quick_tipus
+                        save_session_elemzes(df_updated)
+                        st.success(f"{len(sel_df)} sorhoz rendelve: '{quick_tipus}'")
+                        st.rerun()
+                    else:
+                        st.warning("Nincs kijelölt sor. Kattints a sorokra a kijelöléshez.")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -414,9 +421,133 @@ with tab3:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TAB 4 – Súgó
+# TAB 4 – Összesítő
 # ══════════════════════════════════════════════════════════════════════════════
 with tab4:
+    st.header("Összesítő")
+
+    df_el = get_session_elemzes()
+
+    if df_el.empty:
+        st.info("Még nincsenek adatok. Tölts fel bankkivonatokat az első fülön.")
+    else:
+        df_sum = df_el.copy()
+        for col in ["Összeg", "BCS%", "BR%", "BZ%", "DR%", "közös%", "Összeg nettó"]:
+            df_sum[col] = pd.to_numeric(df_sum[col], errors="coerce").fillna(0)
+
+        # Nettó alap: ha Összeg nettó kitöltött, azt vesszük, egyébként Összeg
+        df_sum["_alap"] = df_sum["Összeg nettó"].where(
+            df_sum["Összeg nettó"].abs() > 0, df_sum["Összeg"]
+        )
+
+        # Egyéni összegek kiszámítása: Összeg * X%
+        df_sum["BCS összeg"] = df_sum["_alap"] * df_sum["BCS%"]
+        df_sum["BR összeg"]  = df_sum["_alap"] * df_sum["BR%"]
+        df_sum["BZ összeg"]  = df_sum["_alap"] * df_sum["BZ%"]
+        df_sum["DR összeg"]  = df_sum["_alap"] * df_sum["DR%"]
+        df_sum["közös összeg"] = df_sum["_alap"] * df_sum["közös%"]
+
+        # ── Összefoglaló táblázat cégek szerint ──────────────────────────────
+        st.subheader("Cégek szerinti összefoglaló")
+
+        grp_cols = ["Számla"] if "Számla" in df_sum.columns else []
+        if grp_cols:
+            grp = df_sum.groupby("Számla").agg(
+                Összes_HUF=("_alap", "sum"),
+                **{"B. Csaba": ("BCS összeg", "sum")},
+                **{"B. Roland": ("BR összeg", "sum")},
+                **{"B. Zoltán": ("BZ összeg", "sum")},
+                **{"D. Róbert": ("DR összeg", "sum")},
+                Közös=("közös összeg", "sum"),
+            ).reset_index()
+            grp.columns = ["Számla", "Összes (HUF)", "B. Csaba", "B. Roland", "B. Zoltán", "D. Róbert", "Közös"]
+
+            fmt_cols = {c: "{:,.0f}" for c in grp.columns if c != "Számla"}
+            st.dataframe(grp.style.format(fmt_cols), use_container_width=True)
+
+            # Végösszeg sor
+            totals = grp.select_dtypes(include="number").sum()
+            st.markdown("**Végösszeg:**")
+            tot_cols = st.columns(5)
+            labels = ["Összes (HUF)", "B. Csaba", "B. Roland", "B. Zoltán", "D. Róbert"]
+            for i, lbl in enumerate(labels):
+                if lbl in totals.index:
+                    tot_cols[i].metric(lbl, f"{totals[lbl]:,.0f} HUF")
+
+        # ── Tagok szerinti összefoglaló ───────────────────────────────────────
+        st.markdown("---")
+        st.subheader("Tagok szerinti összefoglaló")
+
+        inh_cols = st.columns(4)
+        for i, (inh, pct_col, sum_col) in enumerate([
+            ("B. Csaba",  "BCS%", "BCS összeg"),
+            ("B. Roland", "BR%",  "BR összeg"),
+            ("B. Zoltán", "BZ%",  "BZ összeg"),
+            ("D. Róbert", "DR%",  "DR összeg"),
+        ]):
+            total = df_sum[sum_col].sum()
+            inh_cols[i].metric(inh, f"{total:,.0f} HUF")
+
+        # ── Bankkivonatok részletes megtekintése ──────────────────────────────
+        st.markdown("---")
+        st.subheader("Bankkivonat részletes nézet (%-os bontással)")
+
+        if "Számla" in df_sum.columns:
+            szamlak = sorted(df_sum["Számla"].dropna().unique())
+            selected_szamla = st.selectbox("Számla kiválasztása", szamlak, key="osszesito_szamla")
+            df_detail = df_sum[df_sum["Számla"] == selected_szamla].copy()
+
+            display_cols = [
+                "Valutanap", "Partner neve", "típus", "Összeg",
+                "BCS%", "BR%", "BZ%", "DR%", "közös%",
+                "BCS összeg", "BR összeg", "BZ összeg", "DR összeg", "közös összeg",
+            ]
+            display_cols = [c for c in display_cols if c in df_detail.columns]
+
+            fmt = {}
+            for c in display_cols:
+                if "összeg" in c.lower() or c == "Összeg":
+                    fmt[c] = "{:,.0f}"
+                elif c.endswith("%"):
+                    fmt[c] = "{:.1%}"
+
+            st.caption("💡 Kattints a fejlécre szűréshez és rendezéshez.")
+            gb_det = GridOptionsBuilder.from_dataframe(df_detail[display_cols])
+            gb_det.configure_default_column(filter=True, sortable=True, resizable=True, floatingFilter=True)
+            for col in ["Összeg", "BCS összeg", "BR összeg", "BZ összeg", "DR összeg", "közös összeg"]:
+                if col in display_cols:
+                    gb_det.configure_column(col, type=["numericColumn","numberColumnFilter"],
+                        valueFormatter="Math.round(value).toLocaleString('hu-HU')")
+            for col in ["BCS%", "BR%", "BZ%", "DR%", "közös%"]:
+                if col in display_cols:
+                    gb_det.configure_column(col, type=["numericColumn","numberColumnFilter"],
+                        valueFormatter="(value*100).toFixed(1)+'%'")
+            AgGrid(
+                df_detail[display_cols],
+                gridOptions=gb_det.build(),
+                height=450,
+                fit_columns_on_grid_load=False,
+                allow_unsafe_jscode=True,
+                key="detail_grid",
+            )
+
+            # Részösszeg az adott számlára
+            st.markdown(f"**{selected_szamla} — összegzés:**")
+            s_cols = st.columns(5)
+            for i, (lbl, col) in enumerate([
+                ("Összes", "_alap"),
+                ("B. Csaba", "BCS összeg"),
+                ("B. Roland", "BR összeg"),
+                ("B. Zoltán", "BZ összeg"),
+                ("D. Róbert", "DR összeg"),
+            ]):
+                s_cols[i].metric(lbl, f"{df_detail[col].sum():,.0f} HUF")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB 5 – Súgó
+# ══════════════════════════════════════════════════════════════════════════════
+with tab5:
     st.header("Használati útmutató")
     st.markdown("""
 ### Lépések
